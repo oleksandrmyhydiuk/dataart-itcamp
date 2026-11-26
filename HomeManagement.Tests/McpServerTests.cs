@@ -8,21 +8,23 @@ namespace HomeManagement.Tests;
 
 public class McpServerTests
 {
-    private static (DeviceMonitorService Monitor, WorkflowEngineService Workflows, McpServerService Mcp) CreateMcpStack()
+    private static (TestDbContextFactory DbFactory, DeviceMonitorService Monitor, WorkflowEngineService Workflows, McpServerService Mcp) CreateMcpStack()
     {
+        var dbFactory = new TestDbContextFactory();
         var configuration = new ConfigurationBuilder().Build();
-        var monitor = new DeviceMonitorService(configuration, NullLogger<DeviceMonitorService>.Instance);
-        var workflows = new WorkflowEngineService(monitor);
+        var monitor = new DeviceMonitorService(dbFactory, configuration, NullLogger<DeviceMonitorService>.Instance);
+        var workflows = new WorkflowEngineService(dbFactory, monitor);
         var mcp = new McpServerService(monitor, workflows);
-        return (monitor, workflows, mcp);
+        return (dbFactory, monitor, workflows, mcp);
     }
 
     [Fact]
     public async Task HandleJsonRpc_Initialize_ReturnsProtocolVersionAndServerInfo()
     {
-        var (monitor, workflows, mcp) = CreateMcpStack();
-        using var _ = monitor;
-        using var __ = workflows;
+        var (dbFactory, monitor, workflows, mcp) = CreateMcpStack();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = workflows;
 
         var request = new JsonObject
         {
@@ -42,9 +44,10 @@ public class McpServerTests
     [Fact]
     public async Task HandleJsonRpc_ToolsList_ReturnsAllRegisteredSmartHomeTools()
     {
-        var (monitor, workflows, mcp) = CreateMcpStack();
-        using var _ = monitor;
-        using var __ = workflows;
+        var (dbFactory, monitor, workflows, mcp) = CreateMcpStack();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = workflows;
 
         var request = new JsonObject
         {
@@ -63,9 +66,10 @@ public class McpServerTests
     [Fact]
     public async Task HandleJsonRpc_ToolsCall_CreateAndListWorkflows_Succeeds()
     {
-        var (monitor, workflows, mcp) = CreateMcpStack();
-        using var _ = monitor;
-        using var __ = workflows;
+        var (dbFactory, monitor, workflows, mcp) = CreateMcpStack();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = workflows;
 
         var createReq = new JsonObject
         {
@@ -100,9 +104,10 @@ public class McpServerTests
     [Fact]
     public async Task ProcessNaturalLanguagePromptAsync_SelectsAppropriateMcpTool()
     {
-        var (monitor, workflows, mcp) = CreateMcpStack();
-        using var _ = monitor;
-        using var __ = workflows;
+        var (dbFactory, monitor, workflows, mcp) = CreateMcpStack();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = workflows;
 
         var turn = await mcp.ProcessNaturalLanguagePromptAsync("Покажи всі сценарії автоматизації workflow");
 

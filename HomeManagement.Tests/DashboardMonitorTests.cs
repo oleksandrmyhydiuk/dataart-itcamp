@@ -8,8 +8,9 @@ namespace HomeManagement.Tests;
 
 public class DashboardMonitorTests
 {
-    private static DeviceMonitorService CreateService()
+    private static (TestDbContextFactory DbFactory, DeviceMonitorService Service) CreateService()
     {
+        var dbFactory = new TestDbContextFactory();
         var configData = new Dictionary<string, string?>
         {
             ["MonitoredDevices:0:Name"] = "Device1",
@@ -22,26 +23,67 @@ public class DashboardMonitorTests
             .AddInMemoryCollection(configData)
             .Build();
 
-        return new DeviceMonitorService(configuration, NullLogger<DeviceMonitorService>.Instance);
+        var service = new DeviceMonitorService(dbFactory, configuration, NullLogger<DeviceMonitorService>.Instance);
+        return (dbFactory, service);
     }
 
     [Fact]
-    public void Constructor_LoadsConfiguredDevices()
+    public void Constructor_SeedsAndPersistsConfiguredDevicesInSqlite()
     {
-        using var service = CreateService();
-        var devices = service.GetDevices();
+        var (dbFactory, service) = CreateService();
+        using var _ = dbFactory;
+        using var __ = service;
 
+        var devices = service.GetDevices();
         Assert.Equal(2, service.TotalCount);
         Assert.Equal("Device1", devices[0].EffectiveName);
         Assert.Equal("http://localhost:1235", devices[0].EndpointUrl);
         Assert.Equal("Device2", devices[1].EffectiveName);
         Assert.Equal("http://localhost:1237", devices[1].EndpointUrl);
+
+        using var db = dbFactory.CreateDbContext();
+        Assert.Equal(2, db.Devices.Count());
+    }
+
+    [Fact]
+    public async Task AddUpdateAndRemoveDevice_PersistsChangesInSqlite()
+    {
+        var (dbFactory, service) = CreateService();
+        using var _ = dbFactory;
+        using var __ = service;
+
+        var added = await service.AddDeviceAndReturnAsync("http://localhost:1299", "LivingRoomSensor");
+        Assert.NotNull(added);
+        Assert.Equal(3, service.TotalCount);
+
+        var updated = await service.UpdateDeviceAsync(added!.Id, "KitchenSensor", "http://localhost:1300");
+        Assert.NotNull(updated);
+        Assert.Equal("KitchenSensor", updated!.ConfiguredName);
+        Assert.Equal("http://localhost:1300", updated.EndpointUrl);
+
+        using (var db = dbFactory.CreateDbContext())
+        {
+            var persisted = db.Devices.Single(d => d.Id == added.Id);
+            Assert.Equal("KitchenSensor", persisted.Name);
+            Assert.Equal("http://localhost:1300", persisted.EndpointUrl);
+        }
+
+        var removed = await service.RemoveDeviceAsync(added.Id);
+        Assert.True(removed);
+        Assert.Equal(2, service.TotalCount);
+
+        using (var db = dbFactory.CreateDbContext())
+        {
+            Assert.False(db.Devices.Any(d => d.Id == added.Id));
+        }
     }
 
     [Fact]
     public void FindDevice_LocatesByNameAndByUrl()
     {
-        using var service = CreateService();
+        var (dbFactory, service) = CreateService();
+        using var _ = dbFactory;
+        using var __ = service;
 
         var byName = service.FindDevice("Device1");
         var byUrl = service.FindDevice("http://localhost:1237/");
@@ -55,20 +97,11 @@ public class DashboardMonitorTests
     }
 
     [Fact]
-    public void RemoveDevice_DecrementsTotalCount()
-    {
-        using var service = CreateService();
-        var firstId = service.GetDevices().First().Id;
-
-        service.RemoveDevice(firstId);
-
-        Assert.Equal(1, service.TotalCount);
-    }
-
-    [Fact]
     public void ExternalLogs_CanBeAddedAndCleared()
     {
-        using var service = CreateService();
+        var (dbFactory, service) = CreateService();
+        using var _ = dbFactory;
+        using var __ = service;
 
         service.AddExternalLog("TestSource", "UnitTest", "Test log entry");
         Assert.NotEmpty(service.GetActivityLogs());

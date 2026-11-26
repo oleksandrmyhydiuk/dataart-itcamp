@@ -1,11 +1,14 @@
 using System.Globalization;
 using HomeManagement.Shared;
+using HomeManagementDashboard.Data;
 using HomeManagementDashboard.Models;
+using Microsoft.EntityFrameworkCore;
 
 namespace HomeManagementDashboard.Services;
 
 public class WorkflowEngineService : IDisposable
 {
+    private readonly IDbContextFactory<HomeManagementDbContext> _dbFactory;
     private readonly DeviceMonitorService _monitor;
     private readonly List<WorkflowRule> _rules = new();
     private readonly List<WorkflowExecutionLog> _history = new();
@@ -13,16 +16,73 @@ public class WorkflowEngineService : IDisposable
 
     public event Action? OnWorkflowStateChanged;
 
-    public WorkflowEngineService(DeviceMonitorService monitor)
+    public WorkflowEngineService(
+        IDbContextFactory<HomeManagementDbContext> dbFactory,
+        DeviceMonitorService monitor)
     {
+        _dbFactory = dbFactory;
         _monitor = monitor;
-        SeedDefaultScenarios();
+        InitializeFromDatabase();
         _monitor.OnDevicePolledAsync += HandleDevicePolledAsync;
     }
 
-    private void SeedDefaultScenarios()
+    private void InitializeFromDatabase()
     {
-        _rules.Add(new WorkflowRule
+        using var db = _dbFactory.CreateDbContext();
+        db.Database.EnsureCreated();
+
+        var existingRules = db.WorkflowRules
+            .AsNoTracking()
+            .OrderBy(r => r.CreatedAtUtc)
+            .ToList();
+
+        if (existingRules.Count == 0)
+        {
+            var seeded = CreateDefaultScenarios();
+            foreach (var rule in seeded)
+            {
+                db.WorkflowRules.Add(MapToEntity(rule));
+            }
+            db.SaveChanges();
+
+            lock (_syncLock)
+            {
+                _rules.AddRange(seeded);
+            }
+        }
+        else
+        {
+            lock (_syncLock)
+            {
+                _rules.AddRange(existingRules.Select(MapFromEntity));
+            }
+        }
+
+        var recentHistory = db.WorkflowExecutions
+            .AsNoTracking()
+            .OrderByDescending(e => e.TimestampUtc)
+            .Take(40)
+            .ToList();
+
+        lock (_syncLock)
+        {
+            foreach (var h in recentHistory)
+            {
+                _history.Add(new WorkflowExecutionLog(
+                    h.TimestampUtc.ToLocalTime(),
+                    h.RuleId,
+                    h.RuleName,
+                    h.TriggerReason,
+                    h.ActionSummary,
+                    h.ResultOutput,
+                    h.IsError));
+            }
+        }
+    }
+
+    private static List<WorkflowRule> CreateDefaultScenarios() =>
+    [
+        new WorkflowRule
         {
             Id = "wf-temp-guard",
             Name = "Контроль перегріву Device1",
@@ -43,9 +103,8 @@ public class WorkflowEngineService : IDisposable
                 TargetDeviceNameOrUrl = "Device1",
                 CommandOrActionName = "INFO"
             }
-        });
-
-        _rules.Add(new WorkflowRule
+        },
+        new WorkflowRule
         {
             Id = "wf-motion-check",
             Name = "Перевірка датчика руху (Get Motion)",
@@ -66,9 +125,8 @@ public class WorkflowEngineService : IDisposable
                 TargetDeviceNameOrUrl = "Device1",
                 CommandOrActionName = "Get Motion"
             }
-        });
-
-        _rules.Add(new WorkflowRule
+        },
+        new WorkflowRule
         {
             Id = "wf-co2-ventilation",
             Name = "Контроль якості повітря (CO₂ > 520 ppm)",
@@ -90,9 +148,8 @@ public class WorkflowEngineService : IDisposable
                 CommandOrActionName = "VentilationAlert",
                 NotificationMessage = "🍃 Рівень CO₂ перевищив 520 ppm — рекомендовано увімкнути вентиляцію."
             }
-        });
-
-        _rules.Add(new WorkflowRule
+        },
+        new WorkflowRule
         {
             Id = "wf-offline-alert",
             Name = "Сповіщення про втрату зв'язку з пристроєм",
@@ -114,23 +171,68 @@ public class WorkflowEngineService : IDisposable
                 CommandOrActionName = "Alert",
                 NotificationMessage = "Увага! Зафіксовано перехід пристрою в стан OFFLINE."
             }
-        });
-    }
+        }
+    ];
+
+    private static WorkflowRuleEntity MapToEntity(WorkflowRule rule) => new()
+    {
+        Id = rule.Id,
+        Name = rule.Name,
+        Description = rule.Description,
+        IsEnabled = rule.IsEnabled,
+        TriggerType = (int)rule.TriggerType,
+        TriggerDeviceFilter = rule.TriggerDeviceFilter,
+        ConditionField = (int)rule.Condition.Field,
+        ConditionOperator = (int)rule.Condition.Operator,
+        ConditionTargetValue = rule.Condition.TargetValue,
+        ActionType = (int)rule.Action.ActionType,
+        ActionTargetDevice = rule.Action.TargetDeviceNameOrUrl,
+        ActionCommand = rule.Action.CommandOrActionName,
+        NotificationMessage = rule.Action.NotificationMessage,
+        CooldownSeconds = rule.CooldownSeconds,
+        ExecutionCount = rule.ExecutionCount,
+        LastTriggeredUtc = rule.LastTriggeredLocal?.ToUniversalTime(),
+        LastExecutionResult = rule.LastExecutionResult,
+        LastExecutionError = rule.LastExecutionError,
+        CreatedAtUtc = DateTime.UtcNow
+    };
+
+    private static WorkflowRule MapFromEntity(WorkflowRuleEntity entity) => new()
+    {
+        Id = entity.Id,
+        Name = entity.Name,
+        Description = entity.Description,
+        IsEnabled = entity.IsEnabled,
+        TriggerType = (WorkflowTriggerType)entity.TriggerType,
+        TriggerDeviceFilter = entity.TriggerDeviceFilter,
+        Condition = new WorkflowCondition
+        {
+            Field = (WorkflowMetricField)entity.ConditionField,
+            Operator = (ComparisonOperator)entity.ConditionOperator,
+            TargetValue = entity.ConditionTargetValue
+        },
+        Action = new WorkflowActionDefinition
+        {
+            ActionType = (WorkflowActionType)entity.ActionType,
+            TargetDeviceNameOrUrl = entity.ActionTargetDevice,
+            CommandOrActionName = entity.ActionCommand,
+            NotificationMessage = entity.NotificationMessage
+        },
+        CooldownSeconds = entity.CooldownSeconds,
+        ExecutionCount = entity.ExecutionCount,
+        LastTriggeredLocal = entity.LastTriggeredUtc?.ToLocalTime(),
+        LastExecutionResult = entity.LastExecutionResult,
+        LastExecutionError = entity.LastExecutionError
+    };
 
     public IReadOnlyList<WorkflowRule> GetRules()
     {
-        lock (_syncLock)
-        {
-            return _rules.ToList();
-        }
+        lock (_syncLock) return _rules.ToList();
     }
 
     public IReadOnlyList<WorkflowExecutionLog> GetExecutionHistory()
     {
-        lock (_syncLock)
-        {
-            return _history.ToList();
-        }
+        lock (_syncLock) return _history.ToList();
     }
 
     public WorkflowRule AddRule(WorkflowRule rule)
@@ -142,6 +244,12 @@ public class WorkflowEngineService : IDisposable
                 rule.Id = Guid.NewGuid().ToString("N")[..8];
             }
             _rules.Add(rule);
+        }
+
+        using (var db = _dbFactory.CreateDbContext())
+        {
+            db.WorkflowRules.Add(MapToEntity(rule));
+            db.SaveChanges();
         }
 
         _monitor.AddExternalLog("WorkflowEngine", "Scenario Created", $"Створено сценарій '{rule.Name}' ({rule.Condition.Describe()} → {rule.Action.Describe()})");
@@ -157,21 +265,47 @@ public class WorkflowEngineService : IDisposable
             var rule = _rules.FirstOrDefault(r => string.Equals(r.Id, id, StringComparison.OrdinalIgnoreCase));
             removed = rule is not null && _rules.Remove(rule);
         }
-        if (removed) NotifyChanged();
+
+        if (removed)
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var entity = db.WorkflowRules.FirstOrDefault(r => r.Id == id);
+            if (entity is not null)
+            {
+                db.WorkflowRules.Remove(entity);
+                db.SaveChanges();
+            }
+            NotifyChanged();
+        }
         return removed;
     }
 
-    public void ToggleRule(string id)
+    public bool ToggleRule(string id)
     {
+        bool? newState = null;
         lock (_syncLock)
         {
             var rule = _rules.FirstOrDefault(r => string.Equals(r.Id, id, StringComparison.OrdinalIgnoreCase));
             if (rule is not null)
             {
                 rule.IsEnabled = !rule.IsEnabled;
+                newState = rule.IsEnabled;
             }
         }
-        NotifyChanged();
+
+        if (newState.HasValue)
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var entity = db.WorkflowRules.FirstOrDefault(r => r.Id == id);
+            if (entity is not null)
+            {
+                entity.IsEnabled = newState.Value;
+                db.SaveChanges();
+            }
+            NotifyChanged();
+            return true;
+        }
+        return false;
     }
 
     private async Task HandleDevicePolledAsync(MonitoredDeviceState device, bool statusChanged, bool becameOnline)
@@ -198,7 +332,6 @@ public class WorkflowEngineService : IDisposable
 
             if (!triggerMatched) continue;
 
-            // Check cooldown
             if (rule.LastTriggeredLocal.HasValue &&
                 (DateTime.Now - rule.LastTriggeredLocal.Value).TotalSeconds < Math.Max(1, rule.CooldownSeconds))
             {
@@ -291,15 +424,16 @@ public class WorkflowEngineService : IDisposable
             isError = true;
         }
 
+        var nowUtc = DateTime.UtcNow;
         lock (_syncLock)
         {
-            rule.LastTriggeredLocal = DateTime.Now;
+            rule.LastTriggeredLocal = nowUtc.ToLocalTime();
             rule.ExecutionCount++;
             rule.LastExecutionResult = output;
             rule.LastExecutionError = isError;
 
             _history.Insert(0, new WorkflowExecutionLog(
-                DateTime.Now,
+                nowUtc.ToLocalTime(),
                 rule.Id,
                 rule.Name,
                 triggerReason,
@@ -311,6 +445,36 @@ public class WorkflowEngineService : IDisposable
             {
                 _history.RemoveAt(_history.Count - 1);
             }
+        }
+
+        try
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            var entity = await db.WorkflowRules.FirstOrDefaultAsync(r => r.Id == rule.Id);
+            if (entity is not null)
+            {
+                entity.ExecutionCount = rule.ExecutionCount;
+                entity.LastTriggeredUtc = nowUtc;
+                entity.LastExecutionResult = output;
+                entity.LastExecutionError = isError;
+            }
+
+            db.WorkflowExecutions.Add(new WorkflowExecutionEntity
+            {
+                RuleId = rule.Id,
+                RuleName = rule.Name,
+                TriggerReason = triggerReason,
+                ActionSummary = rule.Action.Describe(),
+                ResultOutput = output,
+                IsError = isError,
+                TimestampUtc = nowUtc
+            });
+
+            await db.SaveChangesAsync();
+        }
+        catch
+        {
+            // Ignore transient DB write failures
         }
 
         NotifyChanged();
