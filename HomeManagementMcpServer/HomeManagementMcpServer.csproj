@@ -10,6 +10,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
+    <PackageReference Include="ModelContextProtocol" Version="0.1.0-preview.*" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="..\HomeManagementDeviceApi\Shared\*.cs" LinkBase="Shared" />
     <Compile Include="..\HomeManagementDeviceApi\Command.cs" Link="Shared\Command.cs" />
   </ItemGroup>
