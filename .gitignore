@@ -6,3 +6,6 @@ obj/
 *.suo
 _site/
 TestResults/
+*.db
+*.db-shm
+*.db-wal

@@ -9,6 +9,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="11.0.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="..\HomeManagementDeviceApi\Shared\*.cs" LinkBase="Shared" />
     <Compile Include="..\HomeManagementDeviceApi\Command.cs" Link="Shared\Command.cs" />
   </ItemGroup>
