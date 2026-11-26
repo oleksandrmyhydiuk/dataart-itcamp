@@ -1,8 +1,19 @@
 using System.Text.Json.Nodes;
 using HomeManagementDashboard.Components;
+using HomeManagementDashboard.Data;
 using HomeManagementDashboard.Services;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
+    ?? "Data Source=homemanagement.db";
+
+builder.Services.AddDbContextFactory<HomeManagementDbContext>(options =>
+    options.UseSqlite(connectionString));
+
+builder.Services.AddControllers();
+builder.Services.AddOpenApi();
 
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
@@ -14,7 +25,13 @@ builder.Services.AddSingleton<McpServerService>();
 
 var app = builder.Build();
 
-// Ensure WorkflowEngineService is instantiated on startup so it subscribes to device events immediately
+// Ensure SQLite database schema is initialized and WorkflowEngineService subscribes to telemetry events
+using (var scope = app.Services.CreateScope())
+{
+    var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<HomeManagementDbContext>>();
+    using var db = dbFactory.CreateDbContext();
+    db.Database.EnsureCreated();
+}
 _ = app.Services.GetRequiredService<WorkflowEngineService>();
 
 if (!app.Environment.IsDevelopment())
@@ -24,6 +41,9 @@ if (!app.Environment.IsDevelopment())
 
 app.UseAntiforgery();
 app.MapStaticAssets();
+
+app.MapOpenApi();
+app.MapControllers();
 
 // Summary endpoint
 app.MapGet("/api/dashboard/summary", (DeviceMonitorService monitor, WorkflowEngineService workflows, McpServerService mcp) =>
@@ -41,6 +61,7 @@ app.MapGet("/api/dashboard/summary", (DeviceMonitorService monitor, WorkflowEngi
         enabledWorkflowsCount = rules.Count(r => r.IsEnabled),
         devices = devices.Select(d => new
         {
+            id = d.Id,
             name = d.EffectiveName,
             endpoint = d.EndpointUrl,
             reportedAddress = d.ReportedAddress,
@@ -79,15 +100,6 @@ app.MapGet("/mcp/tools", (McpServerService mcpServer) =>
         inputSchema = t.InputSchema
     });
     return Results.Ok(new { server = "HomeManagement-MCP-Server", protocolVersion = "2024-11-05", tools });
-});
-
-app.MapGet("/api/workflows", (WorkflowEngineService workflows) =>
-{
-    return Results.Ok(new
-    {
-        rules = workflows.GetRules(),
-        recentExecutions = workflows.GetExecutionHistory()
-    });
 });
 
 app.MapRazorComponents<App>()
