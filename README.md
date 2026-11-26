@@ -52,10 +52,10 @@ flowchart LR
 
 | Project | Type | Description |
 | :--- | :--- | :--- |
-| **`HomeManagementDeviceApi`** | ASP.NET Core Minimal API | Simulates smart home IoT devices (`Device1`, `Device2`, etc.), exposing live hardware telemetry (`/info`), supported capabilities (`/config`), and remote command execution (`/command`, `/restart`, `/shutdown`). |
-| **`HomeManagementDashboard`** | Blazor Web App (Interactive Server) | Real-time monitoring dashboard displaying **online/offline device counts**, live SVG temperature charts, device status cards, a visual **Workflow Engine**, and an integrated **AI Assistant & HTTP MCP Server**. |
-| **`HomeManagementMcpServer`** | .NET Console App (`stdio` MCP) | Standalone **Model Context Protocol (MCP)** server over `stdio` (`JSON-RPC 2.0`, protocol `2024-11-05`) allowing external AI clients to auto-discover devices on the local network and interact with them. |
-| **`HomeManagement.Tests`** | xUnit Test Project | Automated unit and integration test suite covering multi-sensor telemetry, `DeviceMonitorService`, `WorkflowEngineService` rule evaluation, and `McpServerService` JSON-RPC 2.0 protocol handlers. |
+| **`HomeManagementDeviceApi`** | ASP.NET Core Minimal API | Simulates virtual smart home IoT devices (`Device1`, `Device2`, etc.), exposing live hardware/environmental telemetry (`/info`), supported capabilities (`/config`), and remote command execution (`/command`, `/restart`, `/shutdown`). |
+| **`HomeManagementDashboard`** | ASP.NET Core Web API + Blazor Server + EF Core SQLite | Full **REST Web API** (`DevicesController`, `WorkflowsController`, OpenAPI `/openapi/v1.json`), **Entity Framework Core + SQLite** persistence (`Devices`, `TelemetryRecords`, `CommandLogs`, `WorkflowRules`, `WorkflowExecutions`), local & subnet **device discovery**, real-time **Blazor Monitoring Dashboard**, and **Workflow Engine**. |
+| **`HomeManagementMcpServer`** | .NET Console App (`ModelContextProtocol` SDK) | Official Microsoft **`ModelContextProtocol`** (`stdio`) MCP server using `AddMcpServer().WithStdioServerTransport().WithToolsFromAssembly()` and `[McpServerToolType]` / `[McpServerTool]` attributes to let AI clients discover devices, query telemetry, and execute commands. |
+| **`HomeManagement.Tests`** | xUnit Test Project | Automated unit and integration test suite running against real in-memory SQLite (`EF Core`), covering multi-sensor telemetry, REST Web API controllers, device CRUD, `WorkflowEngineService`, and MCP handlers. |
 
 ---
 
@@ -190,14 +190,28 @@ Test the standalone `stdio` MCP server directly from the terminal:
 | `POST` | `/restart` | Triggers device reboot command. |
 | `POST` | `/shutdown` | Triggers device shutdown command. |
 
-### Dashboard & MCP Hub (`HomeManagementDashboard`)
+### Hub REST Web API, SQLite Database & MCP Endpoints (`HomeManagementDashboard`)
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/` | Interactive Blazor Monitoring Dashboard, Workflow Builder & AI Assistant UI. |
+| `GET` | `/openapi/v1.json` | Auto-generated OpenAPI 3.x specification for all REST API endpoints. |
+| `GET` | `/api/devices` | Lists all managed smart devices stored in SQLite (supports `?onlineOnly=true`). |
+| `POST` | `/api/devices` | Registers a new virtual smart device (`EndpointUrl`, `Name`) in SQLite. |
+| `PUT` | `/api/devices/{id}` | Updates a managed device's name or endpoint URL in SQLite. |
+| `DELETE` | `/api/devices/{id}` | Deletes a managed device and its stored history from SQLite. |
+| `POST` | `/api/devices/discover` | Discovers virtual smart devices across localhost ports and optionally the local LAN subnet (`IncludeSubnetScan: true`), saving new devices to SQLite. |
+| `GET` | `/api/devices/{idOrName}/info` | Polls live `/info` telemetry from the device, persists the snapshot to SQLite, and returns fresh metrics. |
+| `GET` | `/api/devices/{idOrName}/config` | Returns supported remote commands advertised by the device's `/config`. |
+| `GET` | `/api/devices/{idOrName}/telemetry` | Retrieves historical telemetry snapshots persisted in SQLite (`?limit=50`). |
+| `GET` | `/api/devices/{idOrName}/commands` | Retrieves command execution audit logs persisted in SQLite (`?limit=50`). |
+| `POST` | `/api/devices/{idOrName}/execute` | Executes a named action (`INFO`, `Start Calculator`, `Get Motion`, etc.) and logs the result in SQLite. |
+| `POST` | `/api/devices/{idOrName}/command` | Executes a custom command (`FileName`, `Arguments`) on the device and logs it in SQLite. |
+| `POST` | `/api/devices/{idOrName}/restart` | Sends `POST /restart` to the device and logs the command in SQLite. |
+| `POST` | `/api/devices/{idOrName}/shutdown` | Sends `POST /shutdown` to the device and logs the command in SQLite. |
+| `GET` / `POST` / `DELETE` | `/api/workflows` | Full CRUD + `PATCH /api/workflows/{id}/toggle` and `POST /api/workflows/{id}/trigger` backed by SQLite. |
 | `GET` | `/api/dashboard/summary` | JSON summary of total/online/offline devices, telemetry, and active workflows. |
-| `GET` | `/api/workflows` | JSON list of automation scenarios and execution history. |
 | `GET` | `/mcp/tools` | Lists all available MCP tools and their input JSON schemas. |
-| `POST` | `/mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 endpoint (`initialize`, `tools/list`, `tools/call`, `resources/list`). |
+| `POST` | `/mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 HTTP endpoint. |
 
 ---
 
