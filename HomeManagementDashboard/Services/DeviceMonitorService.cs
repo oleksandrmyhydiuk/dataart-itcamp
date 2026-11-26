@@ -4,12 +4,15 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using HomeManagement.Shared;
+using HomeManagementDashboard.Data;
 using HomeManagementDashboard.Models;
+using Microsoft.EntityFrameworkCore;
 
 namespace HomeManagementDashboard.Services;
 
 public class DeviceMonitorService : IHostedService, IDisposable
 {
+    private readonly IDbContextFactory<HomeManagementDbContext> _dbFactory;
     private readonly ILogger<DeviceMonitorService> _logger;
     private readonly HttpClient _httpClient;
     private readonly List<MonitoredDeviceState> _devices = new();
@@ -31,8 +34,12 @@ public class DeviceMonitorService : IHostedService, IDisposable
     public event Action? OnStateChanged;
     public event Func<MonitoredDeviceState, bool, bool, Task>? OnDevicePolledAsync;
 
-    public DeviceMonitorService(IConfiguration configuration, ILogger<DeviceMonitorService> logger)
+    public DeviceMonitorService(
+        IDbContextFactory<HomeManagementDbContext> dbFactory,
+        IConfiguration configuration,
+        ILogger<DeviceMonitorService> logger)
     {
+        _dbFactory = dbFactory;
         _logger = logger;
 
         var handler = new HttpClientHandler
@@ -46,17 +53,103 @@ public class DeviceMonitorService : IHostedService, IDisposable
             Timeout = TimeSpan.FromSeconds(3.5)
         };
 
-        var configured = configuration.GetSection("MonitoredDevices").Get<List<DeviceEndpointConfig>>() ?? new();
-        if (configured.Count == 0)
+        InitializeFromDatabase(configuration);
+    }
+
+    private void InitializeFromDatabase(IConfiguration configuration)
+    {
+        using var db = _dbFactory.CreateDbContext();
+        db.Database.EnsureCreated();
+
+        var existingDevices = db.Devices
+            .AsNoTracking()
+            .OrderBy(d => d.CreatedAtUtc)
+            .ToList();
+
+        if (existingDevices.Count == 0)
         {
-            configured.Add(new DeviceEndpointConfig { Name = "Device1", Url = "http://localhost:1235" });
-            configured.Add(new DeviceEndpointConfig { Name = "Device2", Url = "http://localhost:1237" });
+            var configured = configuration.GetSection("MonitoredDevices").Get<List<DeviceEndpointConfig>>() ?? new();
+            if (configured.Count == 0)
+            {
+                configured.Add(new DeviceEndpointConfig { Name = "Device1", Url = "http://localhost:1235" });
+                configured.Add(new DeviceEndpointConfig { Name = "Device2", Url = "http://localhost:1237" });
+            }
+
+            foreach (var item in configured)
+            {
+                var normalized = NormalizeUrl(item.Url);
+                var entity = new DeviceEntity
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    Name = string.IsNullOrWhiteSpace(item.Name) ? normalized : item.Name.Trim(),
+                    EndpointUrl = normalized,
+                    CreatedAtUtc = DateTime.UtcNow,
+                    UpdatedAtUtc = DateTime.UtcNow
+                };
+                db.Devices.Add(entity);
+                existingDevices.Add(entity);
+            }
+
+            db.SaveChanges();
         }
 
-        foreach (var item in configured)
+        lock (_syncLock)
         {
-            AddDeviceInternal(item.Url, item.Name);
+            foreach (var entity in existingDevices)
+            {
+                var state = MapEntityToState(entity);
+
+                var recentTelemetry = db.TelemetryRecords
+                    .AsNoTracking()
+                    .Where(t => t.DeviceId == entity.Id && t.IsOnline)
+                    .OrderByDescending(t => t.TimestampUtc)
+                    .Take(24)
+                    .ToList();
+                recentTelemetry.Reverse();
+
+                foreach (var sample in recentTelemetry)
+                {
+                    var localTime = sample.TimestampUtc.ToLocalTime();
+                    state.TemperatureHistory.Add(new MetricSample(localTime, sample.TemperatureCelsius));
+                    state.HumidityHistory.Add(new MetricSample(localTime, sample.HumidityPercent));
+                    state.PowerHistory.Add(new MetricSample(localTime, sample.PowerWatts));
+                    state.Co2History.Add(new MetricSample(localTime, sample.Co2Ppm));
+                }
+
+                _devices.Add(state);
+            }
         }
+    }
+
+    private static MonitoredDeviceState MapEntityToState(DeviceEntity entity)
+    {
+        List<DeviceAction> actions;
+        try
+        {
+            actions = JsonSerializer.Deserialize<List<DeviceAction>>(entity.ActionsJson, JsonOptions) ?? new();
+        }
+        catch
+        {
+            actions = new();
+        }
+
+        return new MonitoredDeviceState
+        {
+            Id = entity.Id,
+            EndpointUrl = entity.EndpointUrl,
+            ConfiguredName = entity.Name,
+            ReportedName = entity.ReportedName,
+            ReportedAddress = entity.ReportedAddress,
+            IsOnline = entity.IsOnline,
+            ResponseTimeMs = entity.ResponseTimeMs,
+            TemperatureCelsius = entity.TemperatureCelsius,
+            HumidityPercent = entity.HumidityPercent,
+            PowerWatts = entity.PowerWatts,
+            Co2Ppm = entity.Co2Ppm,
+            UptimeSeconds = entity.UptimeSeconds,
+            LastOnlineLocal = entity.LastOnlineUtc?.ToLocalTime(),
+            Actions = actions
+        };
     }
 
     public IReadOnlyList<MonitoredDeviceState> GetDevices()
@@ -77,26 +170,17 @@ public class DeviceMonitorService : IHostedService, IDisposable
 
     public int TotalCount
     {
-        get
-        {
-            lock (_syncLock) return _devices.Count;
-        }
+        get { lock (_syncLock) return _devices.Count; }
     }
 
     public int OnlineCount
     {
-        get
-        {
-            lock (_syncLock) return _devices.Count(d => d.IsOnline);
-        }
+        get { lock (_syncLock) return _devices.Count(d => d.IsOnline); }
     }
 
     public int OfflineCount
     {
-        get
-        {
-            lock (_syncLock) return _devices.Count(d => !d.IsOnline);
-        }
+        get { lock (_syncLock) return _devices.Count(d => !d.IsOnline); }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -166,7 +250,6 @@ public class DeviceMonitorService : IHostedService, IDisposable
                 throw new InvalidOperationException("Empty response from /info endpoint.");
             }
 
-            // Also fetch /config if actions are empty or periodically
             try
             {
                 using var configResponse = await _httpClient.GetAsync($"{baseUrl}/config", token);
@@ -236,6 +319,8 @@ public class DeviceMonitorService : IHostedService, IDisposable
                 }
             }
 
+            await PersistTelemetryAsync(device, token);
+
             if (OnDevicePolledAsync is not null)
             {
                 await OnDevicePolledAsync.Invoke(device, !wasOnline || !hadBeenChecked, !wasOnline);
@@ -261,6 +346,8 @@ public class DeviceMonitorService : IHostedService, IDisposable
                 device.HasEverBeenChecked = true;
             }
 
+            await PersistTelemetryAsync(device, token);
+
             if (OnDevicePolledAsync is not null)
             {
                 await OnDevicePolledAsync.Invoke(device, statusChanged, false);
@@ -273,10 +360,56 @@ public class DeviceMonitorService : IHostedService, IDisposable
         }
     }
 
+    private async Task PersistTelemetryAsync(MonitoredDeviceState device, CancellationToken token)
+    {
+        try
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(token);
+            var entity = await db.Devices.FirstOrDefaultAsync(d => d.Id == device.Id, token);
+            if (entity is null) return;
+
+            entity.ReportedName = device.ReportedName;
+            entity.ReportedAddress = device.ReportedAddress;
+            entity.IsOnline = device.IsOnline;
+            entity.ResponseTimeMs = device.ResponseTimeMs;
+            entity.TemperatureCelsius = device.TemperatureCelsius;
+            entity.HumidityPercent = device.HumidityPercent;
+            entity.PowerWatts = device.PowerWatts;
+            entity.Co2Ppm = device.Co2Ppm;
+            entity.UptimeSeconds = device.UptimeSeconds;
+            entity.ActionsJson = JsonSerializer.Serialize(device.Actions, JsonOptions);
+            entity.UpdatedAtUtc = DateTime.UtcNow;
+            if (device.IsOnline)
+            {
+                entity.LastOnlineUtc = DateTime.UtcNow;
+            }
+
+            db.TelemetryRecords.Add(new TelemetryRecordEntity
+            {
+                DeviceId = device.Id,
+                TimestampUtc = DateTime.UtcNow,
+                IsOnline = device.IsOnline,
+                ResponseTimeMs = device.ResponseTimeMs,
+                TemperatureCelsius = device.TemperatureCelsius,
+                HumidityPercent = device.HumidityPercent,
+                PowerWatts = device.PowerWatts,
+                Co2Ppm = device.Co2Ppm,
+                UptimeSeconds = device.UptimeSeconds
+            });
+
+            await db.SaveChangesAsync(token);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to persist telemetry for device {DeviceId}", device.Id);
+        }
+    }
+
     public async Task<string> ExecuteActionAsync(MonitoredDeviceState device, DeviceAction action)
     {
         var baseUrl = device.EndpointUrl.TrimEnd('/');
         var targetUrl = $"{baseUrl}/{action.Command.TrimStart('/')}";
+        var methodStr = action.CommandType.ToString().ToUpperInvariant();
 
         try
         {
@@ -298,15 +431,18 @@ public class DeviceMonitorService : IHostedService, IDisposable
                 ? $"Виконано успішно (HTTP {(int)response.StatusCode})"
                 : body.Trim();
 
+            var isSuccess = response.IsSuccessStatusCode;
+
             lock (_syncLock)
             {
                 device.LastActionName = action.Action;
                 device.LastActionOutput = output;
                 device.LastActionTime = DateTime.Now;
-                device.LastActionIsError = !response.IsSuccessStatusCode;
-                AddLogInternal(device.EffectiveName, $"Action [{action.Action}]", output, !response.IsSuccessStatusCode);
+                device.LastActionIsError = !isSuccess;
+                AddLogInternal(device.EffectiveName, $"Action [{action.Action}]", output, !isSuccess);
             }
 
+            await PersistCommandLogAsync(device.Id, action.Action, methodStr, targetUrl, action.CommandArgs, output, isSuccess);
             NotifyStateChanged();
             return output;
         }
@@ -322,96 +458,269 @@ public class DeviceMonitorService : IHostedService, IDisposable
                 AddLogInternal(device.EffectiveName, $"Action [{action.Action}]", errMsg, isError: true);
             }
 
+            await PersistCommandLogAsync(device.Id, action.Action, methodStr, targetUrl, action.CommandArgs, errMsg, false);
             NotifyStateChanged();
             return errMsg;
         }
     }
 
-    public async Task<bool> AddDeviceAsync(string url, string? customName = null)
+    private async Task PersistCommandLogAsync(
+        string deviceId,
+        string actionName,
+        string httpMethod,
+        string endpoint,
+        string? requestPayload,
+        string responseOutput,
+        bool isSuccess)
     {
-        if (string.IsNullOrWhiteSpace(url)) return false;
-
-        var normalized = url.Trim().TrimEnd('/');
-        if (!normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-            !normalized.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            normalized = $"http://{normalized}";
-        }
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            if (!await db.Devices.AnyAsync(d => d.Id == deviceId)) return;
 
+            db.CommandLogs.Add(new CommandLogEntity
+            {
+                DeviceId = deviceId,
+                ActionName = actionName,
+                HttpMethod = httpMethod,
+                Endpoint = endpoint,
+                RequestPayload = requestPayload,
+                ResponseOutput = responseOutput,
+                IsSuccess = isSuccess,
+                ExecutedAtUtc = DateTime.UtcNow
+            });
+
+            await db.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to persist command log for device {DeviceId}", deviceId);
+        }
+    }
+
+    public async Task<MonitoredDeviceState?> AddDeviceAndReturnAsync(string url, string? customName = null)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+
+        var normalized = NormalizeUrl(url);
         MonitoredDeviceState? added;
+
         lock (_syncLock)
         {
             if (_devices.Any(d => string.Equals(d.EndpointUrl.TrimEnd('/'), normalized, StringComparison.OrdinalIgnoreCase)))
             {
-                return false;
+                return null;
             }
 
-            added = AddDeviceInternal(normalized, customName ?? normalized);
+            added = new MonitoredDeviceState
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                EndpointUrl = normalized,
+                ConfiguredName = string.IsNullOrWhiteSpace(customName) ? normalized : customName.Trim()
+            };
+            _devices.Add(added);
             AddLogInternal(added.EffectiveName, "System", $"Додано новий пристрій для моніторингу: {normalized}");
         }
 
-        if (added is not null)
+        await using (var db = await _dbFactory.CreateDbContextAsync())
         {
-            await PollDeviceAsync(added);
+            db.Devices.Add(new DeviceEntity
+            {
+                Id = added.Id,
+                Name = added.ConfiguredName,
+                EndpointUrl = added.EndpointUrl,
+                CreatedAtUtc = DateTime.UtcNow,
+                UpdatedAtUtc = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
         }
 
-        return true;
+        await PollDeviceAsync(added);
+        return added;
+    }
+
+    public async Task<bool> AddDeviceAsync(string url, string? customName = null)
+    {
+        return await AddDeviceAndReturnAsync(url, customName) is not null;
+    }
+
+    public async Task<MonitoredDeviceState?> UpdateDeviceAsync(string id, string? newName, string? newEndpointUrl)
+    {
+        MonitoredDeviceState? target;
+        lock (_syncLock)
+        {
+            target = _devices.FirstOrDefault(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (target is null) return null;
+
+            if (!string.IsNullOrWhiteSpace(newName))
+            {
+                target.ConfiguredName = newName.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(newEndpointUrl))
+            {
+                target.EndpointUrl = NormalizeUrl(newEndpointUrl);
+            }
+        }
+
+        await using (var db = await _dbFactory.CreateDbContextAsync())
+        {
+            var entity = await db.Devices.FirstOrDefaultAsync(d => d.Id == target.Id);
+            if (entity is not null)
+            {
+                entity.Name = target.ConfiguredName;
+                entity.EndpointUrl = target.EndpointUrl;
+                entity.UpdatedAtUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync();
+            }
+        }
+
+        await PollDeviceAsync(target);
+        NotifyStateChanged();
+        return target;
     }
 
     public void RemoveDevice(string id)
     {
-        lock (_syncLock)
-        {
-            var target = _devices.FirstOrDefault(d => d.Id == id);
-            if (target is not null)
-            {
-                _devices.Remove(target);
-                AddLogInternal(target.EffectiveName, "System", $"Пристрій видалено зі списку моніторингу ({target.EndpointUrl})");
-            }
-        }
-        NotifyStateChanged();
+        _ = RemoveDeviceAsync(id);
     }
 
-    public async Task<int> DiscoverLocalhostDevicesAsync()
+    public async Task<bool> RemoveDeviceAsync(string id)
     {
-        var candidatePorts = new[] { 1234, 1235, 1236, 1237, 1238, 1239, 5000, 5001 };
-        int discovered = 0;
-
-        foreach (var port in candidatePorts)
+        MonitoredDeviceState? target;
+        lock (_syncLock)
         {
-            var url = $"http://localhost:{port}";
-            bool alreadyExists;
-            lock (_syncLock)
+            target = _devices.FirstOrDefault(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (target is null) return false;
+
+            _devices.Remove(target);
+            AddLogInternal(target.EffectiveName, "System", $"Пристрій видалено зі списку моніторингу ({target.EndpointUrl})");
+        }
+
+        await using (var db = await _dbFactory.CreateDbContextAsync())
+        {
+            var entity = await db.Devices.FirstOrDefaultAsync(d => d.Id == target.Id);
+            if (entity is not null)
             {
-                alreadyExists = _devices.Any(d =>
-                    d.EndpointUrl.EndsWith($":{port}", StringComparison.OrdinalIgnoreCase) ||
-                    (port == 1234 && d.EndpointUrl.EndsWith(":1235")) ||
-                    (port == 1236 && d.EndpointUrl.EndsWith(":1237")));
+                db.Devices.Remove(entity);
+                await db.SaveChangesAsync();
             }
+        }
 
-            if (alreadyExists) continue;
+        NotifyStateChanged();
+        return true;
+    }
 
+    public async Task<List<MonitoredDeviceState>> DiscoverDevicesAsync(
+        bool includeSubnetScan = false,
+        int[]? ports = null,
+        CancellationToken cancellationToken = default)
+    {
+        var discovered = new List<MonitoredDeviceState>();
+        var candidateUrls = new List<string>();
+
+        var localhostPorts = ports is { Length: > 0 }
+            ? ports
+            : new[] { 1234, 1235, 1236, 1237, 1238, 1239, 1240, 5000, 5001 };
+
+        foreach (var port in localhostPorts)
+        {
+            candidateUrls.Add($"http://localhost:{port}");
+        }
+
+        if (includeSubnetScan)
+        {
+            var subnet = NetworkManager.GetLocalSubnet();
+            if (!subnet.StartsWith("0.0.0.", StringComparison.Ordinal))
+            {
+                var lanPorts = ports is { Length: > 0 } ? ports : new[] { 1235, 1237, 5000 };
+                for (int host = 1; host <= 254; host++)
+                {
+                    foreach (var port in lanPorts)
+                    {
+                        candidateUrls.Add($"http://{subnet}{host}:{port}");
+                    }
+                }
+            }
+        }
+
+        using var semaphore = new SemaphoreSlim(32);
+        var discoveredLock = new Lock();
+
+        var tasks = candidateUrls.Select(async url =>
+        {
+            await semaphore.WaitAsync(cancellationToken);
             try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
-                using var resp = await _httpClient.GetAsync($"{url}/info", cts.Token);
-                if (resp.IsSuccessStatusCode)
+                bool alreadyExists;
+                lock (_syncLock)
                 {
-                    var info = await resp.Content.ReadFromJsonAsync<DeviceInfo>(JsonOptions, cts.Token);
-                    if (info is not null && !string.IsNullOrWhiteSpace(info.Name))
+                    alreadyExists = _devices.Any(d =>
+                        string.Equals(d.EndpointUrl.TrimEnd('/'), url, StringComparison.OrdinalIgnoreCase) ||
+                        (url.EndsWith(":1234") && d.EndpointUrl.EndsWith(":1235")) ||
+                        (url.EndsWith(":1236") && d.EndpointUrl.EndsWith(":1237")));
+                }
+
+                if (alreadyExists) return;
+
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(includeSubnetScan ? TimeSpan.FromMilliseconds(350) : TimeSpan.FromMilliseconds(800));
+
+                using var resp = await _httpClient.GetAsync($"{url}/info", cts.Token);
+                if (!resp.IsSuccessStatusCode) return;
+
+                var info = await resp.Content.ReadFromJsonAsync<DeviceInfo>(JsonOptions, cts.Token);
+                if (info is null || string.IsNullOrWhiteSpace(info.Name)) return;
+
+                var added = await AddDeviceAndReturnAsync(url, info.Name);
+                if (added is not null)
+                {
+                    lock (discoveredLock)
                     {
-                        await AddDeviceAsync(url, info.Name);
-                        discovered++;
+                        discovered.Add(added);
                     }
                 }
             }
             catch
             {
-                // Port not running a device
+                // Host/port not running a compatible HomeManagement device
             }
-        }
+            finally
+            {
+                semaphore.Release();
+            }
+        });
 
+        await Task.WhenAll(tasks);
         return discovered;
+    }
+
+    public async Task<int> DiscoverLocalhostDevicesAsync()
+    {
+        var found = await DiscoverDevicesAsync(includeSubnetScan: false);
+        return found.Count;
+    }
+
+    public async Task<List<TelemetryRecordEntity>> GetTelemetryHistoryAsync(string deviceId, int limit = 50)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync();
+        return await db.TelemetryRecords
+            .AsNoTracking()
+            .Where(t => t.DeviceId == deviceId)
+            .OrderByDescending(t => t.TimestampUtc)
+            .Take(Math.Clamp(limit, 1, 500))
+            .ToListAsync();
+    }
+
+    public async Task<List<CommandLogEntity>> GetCommandLogsAsync(string deviceId, int limit = 50)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync();
+        return await db.CommandLogs
+            .AsNoTracking()
+            .Where(c => c.DeviceId == deviceId)
+            .OrderByDescending(c => c.ExecutedAtUtc)
+            .Take(Math.Clamp(limit, 1, 500))
+            .ToListAsync();
     }
 
     public void ClearLogs()
@@ -449,6 +758,17 @@ public class DeviceMonitorService : IHostedService, IDisposable
         }
     }
 
+    private static string NormalizeUrl(string url)
+    {
+        var normalized = url.Trim().TrimEnd('/');
+        if (!normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !normalized.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = $"http://{normalized}";
+        }
+        return normalized;
+    }
+
     private static void AppendSample(List<MetricSample> history, double value)
     {
         history.Add(new MetricSample(DateTime.Now, value));
@@ -456,18 +776,6 @@ public class DeviceMonitorService : IHostedService, IDisposable
         {
             history.RemoveAt(0);
         }
-    }
-
-    private MonitoredDeviceState AddDeviceInternal(string url, string name)
-    {
-        var state = new MonitoredDeviceState
-        {
-            Id = Guid.NewGuid().ToString("N"),
-            EndpointUrl = url.TrimEnd('/'),
-            ConfiguredName = name
-        };
-        _devices.Add(state);
-        return state;
     }
 
     private void AddLogInternal(string deviceName, string category, string message, bool isError = false)

@@ -8,33 +8,39 @@ namespace HomeManagement.Tests;
 
 public class WorkflowEngineTests
 {
-    private static (DeviceMonitorService Monitor, WorkflowEngineService Engine) CreateEngine()
+    private static (TestDbContextFactory DbFactory, DeviceMonitorService Monitor, WorkflowEngineService Engine) CreateEngine()
     {
+        var dbFactory = new TestDbContextFactory();
         var configuration = new ConfigurationBuilder().Build();
-        var monitor = new DeviceMonitorService(configuration, NullLogger<DeviceMonitorService>.Instance);
-        var engine = new WorkflowEngineService(monitor);
-        return (monitor, engine);
+        var monitor = new DeviceMonitorService(dbFactory, configuration, NullLogger<DeviceMonitorService>.Instance);
+        var engine = new WorkflowEngineService(dbFactory, monitor);
+        return (dbFactory, monitor, engine);
     }
 
     [Fact]
-    public void SeedDefaultScenarios_CreatesInitialWorkflows()
+    public void SeedDefaultScenarios_CreatesAndPersistsInitialWorkflowsInSqlite()
     {
-        var (monitor, engine) = CreateEngine();
-        using var _ = monitor;
-        using var __ = engine;
+        var (dbFactory, monitor, engine) = CreateEngine();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = engine;
 
         var rules = engine.GetRules();
         Assert.True(rules.Count >= 4);
         Assert.Contains(rules, r => r.Id == "wf-temp-guard");
         Assert.Contains(rules, r => r.Id == "wf-co2-ventilation");
+
+        using var db = dbFactory.CreateDbContext();
+        Assert.True(db.WorkflowRules.Count() >= 4);
     }
 
     [Fact]
-    public void AddToggleAndRemoveRule_ModifiesRuleCollection()
+    public void AddToggleAndRemoveRule_PersistsInSqlite()
     {
-        var (monitor, engine) = CreateEngine();
-        using var _ = monitor;
-        using var __ = engine;
+        var (dbFactory, monitor, engine) = CreateEngine();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = engine;
 
         var customRule = engine.AddRule(new WorkflowRule
         {
@@ -61,17 +67,24 @@ public class WorkflowEngineTests
         engine.ToggleRule(customRule.Id);
         Assert.Contains(engine.GetRules(), r => r.Id == customRule.Id && !r.IsEnabled);
 
+        using (var db = dbFactory.CreateDbContext())
+        {
+            var persisted = db.WorkflowRules.Single(r => r.Id == customRule.Id);
+            Assert.False(persisted.IsEnabled);
+        }
+
         var removed = engine.RemoveRule(customRule.Id);
         Assert.True(removed);
         Assert.DoesNotContain(engine.GetRules(), r => r.Id == customRule.Id);
     }
 
     [Fact]
-    public async Task TriggerRuleManuallyAsync_ExecutesNotificationScenarioAndLogsHistory()
+    public async Task TriggerRuleManuallyAsync_ExecutesNotificationScenarioAndPersistsHistoryInSqlite()
     {
-        var (monitor, engine) = CreateEngine();
-        using var _ = monitor;
-        using var __ = engine;
+        var (dbFactory, monitor, engine) = CreateEngine();
+        using var _ = dbFactory;
+        using var __ = monitor;
+        using var ___ = engine;
 
         var (success, output) = await engine.TriggerRuleManuallyAsync("wf-co2-ventilation");
 
@@ -79,6 +92,9 @@ public class WorkflowEngineTests
         Assert.Contains("CO₂", output);
         Assert.NotEmpty(engine.GetExecutionHistory());
         Assert.Equal("wf-co2-ventilation", engine.GetExecutionHistory()[0].RuleId);
+
+        using var db = dbFactory.CreateDbContext();
+        Assert.Single(db.WorkflowExecutions);
     }
 
     [Fact]
